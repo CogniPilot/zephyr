@@ -387,6 +387,11 @@ static ssize_t rpmsgfs_read(struct fs_file_t *zfp, void *ptr, size_t size)
 		.count = size,
 	};
 
+	/* The remote does not answer a read of 0 bytes */
+	if (size == 0) {
+		return 0;
+	}
+
 	ret = rpmsgfs_send_recv_ext(priv, RPMSGFS_READ, true, (struct rpmsgfs_header_s *)&msg,
 				    sizeof(msg), (void *)&read, &cookie);
 
