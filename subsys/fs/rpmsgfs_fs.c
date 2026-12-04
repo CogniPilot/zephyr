@@ -278,12 +278,17 @@ static int rpmsgfs_close(struct fs_file_t *zfp)
 		.fd = (int)zfp->filep,
 	};
 
+	/* Already released by a close that failed */
+	if (msg.fd < 0) {
+		return 0;
+	}
+
 	ret = rpmsgfs_send_recv(priv, RPMSGFS_CLOSE, true, (struct rpmsgfs_header_s *)&msg,
 				sizeof(msg), NULL);
 
-	if (ret >= 0) {
-		priv->crefs--;
-	}
+	/* Release the local reference whatever the remote answered */
+	zfp->filep = (void *)-1;
+	priv->crefs--;
 
 	return ret;
 }
@@ -610,9 +615,15 @@ static int rpmsgfs_closedir(struct fs_dir_t *zdp)
 		.fd = dir,
 	};
 
+	/* Already released by a close that failed */
+	if (dir < 0) {
+		return 0;
+	}
+
 	ret = rpmsgfs_send_recv(priv, RPMSGFS_CLOSEDIR, true, (struct rpmsgfs_header_s *)&msg,
 				sizeof(msg), NULL);
 
+	zdp->dirp = (void *)-1;
 	priv->crefs--;
 
 	return ret;
