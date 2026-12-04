@@ -91,7 +91,10 @@ struct iovec {
 };
 
 struct rpmsgfs_cookie_s {
+	sys_snode_t node;
 	struct k_sem sem;
+	uint64_t id;      /* Sent as the header cookie, never 0 */
+	uint32_t command; /* The only reply command accepted for this request */
 	int result;
 	void *data;
 };
