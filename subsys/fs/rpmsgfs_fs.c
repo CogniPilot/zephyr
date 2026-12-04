@@ -119,13 +119,7 @@ static int rpmsgfs_send_recv_ext(struct rpmsgfs_s *priv, uint32_t command, bool 
 		goto err_out_release_tx;
 	}
 
-	if (data) {
-		cookie->data = data;
-	} else if (copy) {
-		cookie->data = msg;
-	} else {
-		cookie->data = NULL;
-	}
+	cookie->data = data;
 
 	key = k_spin_lock(&cookie_lock);
 	cookie->id = ++cookie_id;
@@ -379,7 +373,9 @@ static ssize_t rpmsgfs_read(struct fs_file_t *zfp, void *ptr, size_t size)
 	int ret = 0;
 
 	struct rpmsgfs_s *priv = zfp->mp->storage_dev;
-	struct rpmsgfs_cookie_s cookie;
+	struct rpmsgfs_cookie_s cookie = {
+		.size = size,
+	};
 
 	struct iovec read = {
 		.iov_base = ptr,
@@ -404,7 +400,7 @@ static ssize_t rpmsgfs_read(struct fs_file_t *zfp, void *ptr, size_t size)
 		return ret;
 	}
 
-	return read.iov_len > 0 ? read.iov_len : cookie.result;
+	return read.iov_len;
 }
 
 static ssize_t rpmsgfs_write(struct fs_file_t *zfp, const void *ptr, size_t size)
@@ -672,6 +668,22 @@ static int rpmsgfs_statvfs(struct fs_mount_t *mountp, const char *absolute_path,
  *
  */
 
+/* Copy the name at offset in a reply of len bytes; the name may lack its terminating zero */
+static int rpmsgfs_copy_name(struct fs_dirent *entry, const void *data, size_t len, size_t offset)
+{
+	size_t name_len;
+
+	if (len < offset) {
+		return -EIO;
+	}
+
+	name_len = MIN(len - offset, sizeof(entry->name) - 1);
+	memcpy(entry->name, (const uint8_t *)data + offset, name_len);
+	entry->name[name_len] = '\0';
+
+	return 0;
+}
+
 static int rpmsgfs_default_handler(struct rpmsg_endpoint *ept, void *data, size_t len, uint32_t src,
 				   void *priv)
 {
@@ -679,10 +691,6 @@ static int rpmsgfs_default_handler(struct rpmsg_endpoint *ept, void *data, size_
 	struct rpmsgfs_cookie_s *cookie = priv;
 
 	cookie->result = header->result;
-	if (cookie->result >= 0 && cookie->data) {
-		memcpy(cookie->data, data, len);
-	}
-
 	k_sem_give(&cookie->sem);
 
 	return 0;
@@ -698,8 +706,10 @@ static int rpmsgfs_readdir_handler(struct rpmsg_endpoint *ept, void *data, size_
 
 	cookie->result = header->result;
 	if (cookie->result >= 0) {
-		strncpy(entry->name, rsp->name, sizeof(entry->name) - 1);
-		entry->name[sizeof(entry->name) - 1] = 0;
+		cookie->result = rpmsgfs_copy_name(entry, data, len,
+						   offsetof(struct rpmsgfs_readdir_s, name));
+	}
+	if (cookie->result >= 0) {
 		entry->type = rsp->type == RPMSGFS_DT_DIR ? FS_DIR_ENTRY_DIR : FS_DIR_ENTRY_FILE;
 		entry->size = 0; /* cannot fill in size, sorry.. */
 	}
@@ -719,11 +729,13 @@ static int rpmsgfs_stat_handler(struct rpmsg_endpoint *ept, void *data, size_t l
 
 	cookie->result = header->result;
 	if (cookie->result >= 0) {
+		cookie->result = rpmsgfs_copy_name(entry, data, len,
+						   offsetof(struct rpmsgfs_fstat_s, pathname));
+	}
+	if (cookie->result >= 0) {
 		entry->size = rsp->buf.size;
 		entry->type =
 			rsp->buf.mode & RPMSGFS_S_IFDIR ? FS_DIR_ENTRY_DIR : FS_DIR_ENTRY_FILE;
-		strncpy(entry->name, rsp->pathname, sizeof(entry->name) - 1);
-		entry->name[sizeof(entry->name) - 1] = 0;
 	}
 
 	k_sem_give(&cookie->sem);
@@ -740,6 +752,9 @@ static int rpmsgfs_statfs_handler(struct rpmsg_endpoint *ept, void *data, size_t
 	struct fs_statvfs *stat = cookie->data;
 
 	cookie->result = header->result;
+	if (cookie->result >= 0 && len < sizeof(*rsp)) {
+		cookie->result = -EIO;
+	}
 	if (cookie->result >= 0) {
 		stat->f_bsize = rsp->bsize;
 		stat->f_frsize = rsp->bsize;
@@ -762,11 +777,19 @@ static int rpmsgfs_read_handler(struct rpmsg_endpoint *ept, void *data, size_t l
 
 	cookie->result = header->result;
 	if (cookie->result > 0) {
-		memcpy((uint8_t *)read->iov_base + read->iov_len, rsp->buf, cookie->result);
-		read->iov_len += cookie->result;
+		size_t count = cookie->result;
+
+		/* Reject a reply that reports more than it carries or than was requested */
+		if (len < sizeof(*rsp) || count > len - sizeof(*rsp) ||
+		    count > cookie->size - read->iov_len) {
+			cookie->result = -EIO;
+		} else {
+			memcpy((uint8_t *)read->iov_base + read->iov_len, rsp->buf, count);
+			read->iov_len += count;
+		}
 	}
 
-	if (cookie->result <= 0 || read->iov_len >= rsp->count) {
+	if (cookie->result <= 0 || read->iov_len >= cookie->size) {
 		k_sem_give(&cookie->sem);
 	}
 

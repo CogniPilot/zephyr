@@ -97,6 +97,7 @@ struct rpmsgfs_cookie_s {
 	uint32_t command; /* The only reply command accepted for this request */
 	int result;
 	void *data;
+	size_t size; /* Bytes requested by a READ */
 };
 
 struct rpmsgfs_header_s {
