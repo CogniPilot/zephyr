@@ -28,6 +28,7 @@ This is probably not what you want. Please check configuration.
 
 #define MAX_PATH_LEN    255
 #define ENOTEMPTY_POSIX 39
+#define RPMSGFS_TIMEOUT SYS_TIMEOUT_MS(CONFIG_FILE_SYSTEM_RPMSGFS_TIMEOUT_MS)
 
 /* This structure represents the overall mountpoint state.  An instance of
  * this structure is retained as inode private data on each mountpoint that
@@ -138,14 +139,19 @@ static int rpmsgfs_send_recv_ext(struct rpmsgfs_s *priv, uint32_t command, bool 
 	}
 
 	if (ret >= 0) {
-		ret = k_sem_take(&cookie->sem, K_FOREVER);
+		ret = k_sem_take(&cookie->sem, RPMSGFS_TIMEOUT);
 	}
 
 	key = k_spin_lock(&cookie_lock);
 	sys_slist_find_and_remove(&cookie_list, &cookie->node);
 	k_spin_unlock(&cookie_lock, key);
 
-	if (ret < 0) {
+	if (ret == -EAGAIN) {
+		/* The reply may have completed the request after the wait expired */
+		if (k_sem_take(&cookie->sem, K_NO_WAIT) < 0) {
+			return -ETIMEDOUT;
+		}
+	} else if (ret < 0) {
 		LOG_ERR("rpmsg_send failed: %d", ret);
 		goto err_out_release_tx;
 	}
@@ -873,8 +879,14 @@ static int connect_to_endpoint(struct rpmsgfs_s *priv)
 				   rpmsgfs_callback, NULL);
 
 	if (ret >= 0) {
+		k_timepoint_t end = sys_timepoint_calc(RPMSGFS_TIMEOUT);
+
 		/* wait for an updated dest_addr by the announcement msg or RPMSGFS_INIT cmd */
 		while (ept->dest_addr == RPMSG_ADDR_ANY) {
+			if (sys_timepoint_expired(end)) {
+				rpmsg_destroy_ept(ept);
+				return -ETIMEDOUT;
+			}
 			k_sleep(K_USEC(10));
 		}
 	}
@@ -920,7 +932,7 @@ static int rpmsgfs_mount(struct fs_mount_t *mountp)
 #ifdef CONFIG_FILE_SYSTEM_RPMSGFS_SINGLE_CHANNEL
 	if (!ept_connected) {
 		ret = connect_to_endpoint(priv);
-		ept_connected = true;
+		ept_connected = ret >= 0;
 	}
 #else
 	ret = connect_to_endpoint(priv);
